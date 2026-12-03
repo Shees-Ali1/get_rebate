@@ -14,6 +14,12 @@ import { resolveUserId, unwrapList } from '../../lib/api';
 import { useAuth } from '../../context/AuthContext';
 import * as marketplaceApi from '../../api/marketplace';
 import * as zipApi from '../../api/zipcodes';
+import {
+  CLOSEST_FALLBACK_RADIUS_MILES,
+  CONSUMER_SEARCH_RADIUS_MILES,
+  getClaimedZipsFromEntity,
+  selectByZipProximity,
+} from '../../lib/consumerZipProximity';
 
 function toPrice(value, cents) {
   if (typeof value === 'number' && value > 0) return value;
@@ -51,31 +57,7 @@ function normalizeLoanOfficer(item) {
 }
 
 function getClaimedZips(entity) {
-  const claimed = entity?.claimedZipCodes;
-  if (Array.isArray(claimed)) {
-    return claimed.map((z) => (typeof z === 'string' ? z : (z?.zipCode || z?.postalCode || z?.zipcode || ''))).filter(Boolean);
-  }
-  const zips = entity?.zipCodes;
-  if (Array.isArray(zips)) {
-    return zips.map((z) => (z?.zipCode || z?.postalCode || z?.zipcode || '')).filter(Boolean);
-  }
-  return [];
-}
-
-function filterAgentsByZipMap(rows, zipMap) {
-  if (!zipMap || Object.keys(zipMap).length === 0) return rows;
-  return rows.filter((row) => {
-    const zips = getClaimedZips(row?.raw);
-    return zips.some((z) => zipMap[String(z).trim()] != null);
-  });
-}
-
-function filterLoanOfficersByZipMap(rows, zipMap) {
-  if (!zipMap || Object.keys(zipMap).length === 0) return rows;
-  return rows.filter((row) => {
-    const zips = getClaimedZips(row?.raw);
-    return zips.some((z) => zipMap[String(z).trim()] != null);
-  });
+  return getClaimedZipsFromEntity(entity);
 }
 
 function filterListingsByZipMap(rows, zipMap) {
@@ -167,7 +149,8 @@ export function BuyerHomePage() {
   const [openHouses, setOpenHouses] = useState([]);
   const [loanOfficers, setLoanOfficers] = useState([]);
   const [favoriteIds, setFavoriteIds] = useState(new Set());
-  const [within10MilesMap, setWithin10MilesMap] = useState({});
+  const [withinRadiusMap, setWithinRadiusMap] = useState({});
+  const [fallbackRadiusMap, setFallbackRadiusMap] = useState({});
   const [searchedZip, setSearchedZip] = useState('');
   const [visibleAgentsCount, setVisibleAgentsCount] = useState(10);
   const resultsRef = useRef(null);
@@ -181,18 +164,21 @@ export function BuyerHomePage() {
     setLoading(true);
     setError('');
     let zipMap = {};
+    let wideZipMap = {};
     const normalizedZip = normalizeZip(zip);
     const hasValidZip = /^\d{5}$/.test(normalizedZip);
     setSearchedZip(hasValidZip ? normalizedZip : '');
     if (hasValidZip) {
       try {
-        zipMap = await zipApi.getZipCodesWithinMiles(normalizedZip, 10);
-        setWithin10MilesMap(zipMap);
+        zipMap = await zipApi.getZipCodesWithinMiles(normalizedZip, CONSUMER_SEARCH_RADIUS_MILES);
+        setWithinRadiusMap(zipMap);
       } catch (e) {
-        setWithin10MilesMap({});
+        zipMap = {};
+        setWithinRadiusMap({});
       }
     } else {
-      setWithin10MilesMap({});
+      setWithinRadiusMap({});
+      setFallbackRadiusMap({});
     }
 
     const results = await Promise.allSettled([
@@ -207,16 +193,48 @@ export function BuyerHomePage() {
     const rawListings = listingRes ? unwrapList(listingRes, ['listings', 'data']) : [];
     const rawLoanOfficers = loanRes ? unwrapList(loanRes, ['loanOfficers', 'data']) : [];
 
+    const normalizedAgents = rawAgents.map(normalizeAgent);
+    const normalizedLoanOfficers = rawLoanOfficers.map(normalizeLoanOfficer);
     const normalizedOpenHouses = [];
     rawListings.forEach((listing) => {
       const ohs = Array.isArray(listing?.openHouses) ? listing.openHouses : [];
       ohs.forEach((oh, idx) => normalizedOpenHouses.push(normalizeOpenHouse(listing, oh, idx)));
     });
 
-    setAgents(rawAgents.map(normalizeAgent));
+    // If nobody is within 25 miles, load a wider radius to pick the 3 closest (spec fallback)
+    if (hasValidZip) {
+      const agentsInRadius = selectByZipProximity(normalizedAgents, {
+        radiusZipMap: zipMap,
+        exactZip: normalizedZip,
+        getZips: (row) => getClaimedZips(row?.raw),
+        fallbackCount: 0,
+      });
+      const losInRadius = selectByZipProximity(normalizedLoanOfficers, {
+        radiusZipMap: zipMap,
+        exactZip: normalizedZip,
+        getZips: (row) => getClaimedZips(row?.raw),
+        fallbackCount: 0,
+      });
+      if (agentsInRadius.length === 0 || losInRadius.length === 0) {
+        try {
+          wideZipMap = await zipApi.getZipCodesWithinMiles(
+            normalizedZip,
+            CLOSEST_FALLBACK_RADIUS_MILES
+          );
+          setFallbackRadiusMap(wideZipMap);
+        } catch (e) {
+          wideZipMap = {};
+          setFallbackRadiusMap({});
+        }
+      } else {
+        setFallbackRadiusMap({});
+      }
+    }
+
+    setAgents(normalizedAgents);
     setListings(rawListings.map(normalizeListing));
     setOpenHouses(normalizedOpenHouses);
-    setLoanOfficers(rawLoanOfficers.map(normalizeLoanOfficer));
+    setLoanOfficers(normalizedLoanOfficers);
 
     if (userId) {
       const favs = new Set();
@@ -382,24 +400,41 @@ export function BuyerHomePage() {
   }, [activeTab, userId, favoriteIds, showToast]);
 
   const tabData = useMemo(() => {
-    const zipMap = within10MilesMap;
-    const applySearchRanking = (rows, getZips) => {
-      if (!searchedZip) return rows;
-      return sortRowsByZipProximity(rows, zipMap, searchedZip, getZips);
-    };
+    const zipMap = withinRadiusMap;
+    const hasZipFilter = Boolean(searchedZip) && Object.keys(zipMap).length > 0;
 
-    const filteredAgents = filterAgentsByZipMap(agents, zipMap);
-    const filteredHomes = filterListingsByZipMap(listings, zipMap);
-    const filteredOpenHouses = filterListingsByZipMap(openHouses, zipMap);
-    const filteredLoanOfficers = filterLoanOfficersByZipMap(loanOfficers, zipMap);
+    if (!searchedZip) {
+      return {
+        agents,
+        homes: listings,
+        openHouses,
+        loanOfficers,
+      };
+    }
+
+    const agentsNear = selectByZipProximity(agents, {
+      radiusZipMap: zipMap,
+      fallbackZipMap: fallbackRadiusMap,
+      exactZip: searchedZip,
+      getZips: (row) => getClaimedZips(row?.raw),
+    });
+    const loanOfficersNear = selectByZipProximity(loanOfficers, {
+      radiusZipMap: zipMap,
+      fallbackZipMap: fallbackRadiusMap,
+      exactZip: searchedZip,
+      getZips: (row) => getClaimedZips(row?.raw),
+    });
+
+    const filteredHomes = hasZipFilter ? filterListingsByZipMap(listings, zipMap) : listings;
+    const filteredOpenHouses = hasZipFilter ? filterListingsByZipMap(openHouses, zipMap) : openHouses;
 
     return {
-      agents: applySearchRanking(filteredAgents, (row) => getClaimedZips(row?.raw)),
-      homes: applySearchRanking(filteredHomes, (row) => [getListingZip(row)]),
-      openHouses: applySearchRanking(filteredOpenHouses, (row) => [getListingZip(row)]),
-      loanOfficers: applySearchRanking(filteredLoanOfficers, (row) => getClaimedZips(row?.raw)),
+      agents: agentsNear,
+      homes: sortRowsByZipProximity(filteredHomes, zipMap, searchedZip, (row) => [getListingZip(row)]),
+      openHouses: sortRowsByZipProximity(filteredOpenHouses, zipMap, searchedZip, (row) => [getListingZip(row)]),
+      loanOfficers: loanOfficersNear,
     };
-  }, [agents, listings, openHouses, loanOfficers, within10MilesMap, searchedZip]);
+  }, [agents, listings, openHouses, loanOfficers, withinRadiusMap, fallbackRadiusMap, searchedZip]);
 
   const kpis = useMemo(() => [
     { label: 'Agents Found', value: String(tabData.agents.length) },

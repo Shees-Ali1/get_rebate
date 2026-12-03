@@ -336,7 +336,7 @@ class ZipCodesService {
   /// Returns map of postalCode -> distanceMiles (for filtering + sorting agents/LOs by proximity)
   Future<Map<String, double>> getZipCodesWithinMiles({
     required String zipcode,
-    int miles = 10,
+    int miles = 25,
   }) async {
     final trimmed = zipcode.trim();
     if (!RegExp(r'^\d{5}$').hasMatch(trimmed)) {

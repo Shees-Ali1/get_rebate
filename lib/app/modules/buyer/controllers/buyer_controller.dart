@@ -23,6 +23,7 @@ import 'package:getrebate/app/utils/api_constants.dart';
 import 'package:getrebate/app/utils/snackbar_helper.dart';
 import 'package:getrebate/app/utils/error_handler.dart';
 import 'package:getrebate/app/utils/rebate_restricted_states.dart';
+import 'package:getrebate/app/utils/consumer_zip_proximity.dart';
 import 'package:getrebate/app/theme/app_theme.dart';
 
 class BuyerV2Controller extends GetxController {
@@ -35,7 +36,10 @@ class BuyerV2Controller extends GetxController {
   final _selectedTab =
       0.obs; // 0: Agents, 1: Homes for Sale, 2: Open Houses, 3: Loan Officers
   final _currentZipCode = Rxn<String>(); // Current ZIP code filter
+  /// ZIP -> distance for claimed ZIPs within consumer search radius (25mi)
   Map<String, double>? _within10MilesMap;
+  /// Wider map used only for closest-3 fallback when 25mi is empty
+  Map<String, double>? _fallbackMilesMap;
   final _agentsDisplayCount = 10.obs;
   final _loanOfficersDisplayCount = 10.obs;
   final _listingsDisplayCount = 10.obs;
@@ -1228,47 +1232,28 @@ class BuyerV2Controller extends GetxController {
 
     final normalizedZipCode = zipCode.trim();
     final map = _within10MilesMap;
-    final useWithin10 = map != null && map.isNotEmpty;
+    final useWithinRadius = map != null && map.isNotEmpty;
 
-    if (useWithin10) {
+    if (useWithinRadius) {
       final mapNorm = map.map((k, v) => MapEntry(k.trim(), v));
       final zipSet = mapNorm.keys.toSet();
+      final fallbackNorm = _fallbackMilesMap?.map((k, v) => MapEntry(k.trim(), v));
 
-      // Only agents who have claimed the zip (claimedZipCodes only)
-      double minDistAgent(AgentModel a) {
-        if (a.claimedZipCodes.isEmpty) return double.infinity;
-        double best = double.infinity;
-        for (final z in a.claimedZipCodes) {
-          final t = z.trim();
-          if (zipSet.contains(t)) {
-            final d = mapNorm[t] ?? double.infinity;
-            if (d < best) best = d;
-          }
-        }
-        return best;
-      }
+      _agents.value = selectByZipProximity<AgentModel>(
+        items: _allAgents.toList(),
+        radiusZipMap: mapNorm,
+        fallbackZipMap: fallbackNorm,
+        claimedZipsOf: (a) => a.claimedZipCodes,
+        exactZip: normalizedZipCode,
+      );
 
-      // Only loan officers who have claimed the zip (claimedZipCodes only)
-      double minDistLO(LoanOfficerModel lo) {
-        if (lo.claimedZipCodes.isEmpty) return double.infinity;
-        double best = double.infinity;
-        for (final z in lo.claimedZipCodes) {
-          final t = z.trim();
-          if (zipSet.contains(t)) {
-            final d = mapNorm[t] ?? double.infinity;
-            if (d < best) best = d;
-          }
-        }
-        return best;
-      }
-
-      final agentList = _allAgents.where((a) => minDistAgent(a) < double.infinity).toList();
-      agentList.sort((a, b) => minDistAgent(a).compareTo(minDistAgent(b)));
-      _agents.value = agentList;
-
-      final loList = _allLoanOfficers.where((lo) => minDistLO(lo) < double.infinity).toList();
-      loList.sort((a, b) => minDistLO(a).compareTo(minDistLO(b)));
-      _loanOfficers.value = loList;
+      _loanOfficers.value = selectByZipProximity<LoanOfficerModel>(
+        items: _allLoanOfficers.toList(),
+        radiusZipMap: mapNorm,
+        fallbackZipMap: fallbackNorm,
+        claimedZipsOf: (lo) => lo.claimedZipCodes,
+        exactZip: normalizedZipCode,
+      );
 
       final listingList = _allListings
           .where((l) => zipSet.contains((l.address.zip ?? '').trim()))
@@ -1318,7 +1303,7 @@ class BuyerV2Controller extends GetxController {
     }
 
     if (kDebugMode) {
-      print('🔍 ZIP filter: $normalizedZipCode (within10mi: $useWithin10)');
+      print('🔍 ZIP filter: $normalizedZipCode (within${kConsumerSearchRadiusMiles}mi: $useWithinRadius)');
       print('   Agents: ${_agents.length} | LOs: ${_loanOfficers.length}');
     }
 
@@ -1447,7 +1432,7 @@ class BuyerV2Controller extends GetxController {
       try {
         _within10MilesMap = await _zipCodesService.getZipCodesWithinMiles(
           zipcode: trimmedZipCode,
-          miles: 10,
+          miles: kConsumerSearchRadiusMiles,
         );
       } on ZipCodesServiceException catch (e) {
         if (kDebugMode) print('❌ within10miles API: ${e.message}');
@@ -1459,10 +1444,25 @@ class BuyerV2Controller extends GetxController {
         _within10MilesMap = null;
       }
 
+      _fallbackMilesMap = null;
       _applyZipCodeFilter();
 
+      // Spec fallback: if no agent/LO within 25mi, load wider radius and show 3 closest
+      final needFallback = _agents.isEmpty || _loanOfficers.isEmpty;
+      if (needFallback && _within10MilesMap != null) {
+        try {
+          _fallbackMilesMap = await _zipCodesService.getZipCodesWithinMiles(
+            zipcode: trimmedZipCode,
+            miles: kClosestFallbackRadiusMiles,
+          );
+          _applyZipCodeFilter();
+        } catch (e) {
+          if (kDebugMode) print('⚠️ closest fallback radius: $e');
+        }
+      }
+
       if (kDebugMode) {
-        print('🔍 Filtered by ZIP $trimmedZipCode (within 10mi)');
+        print('🔍 Filtered by ZIP $trimmedZipCode (within ${kConsumerSearchRadiusMiles}mi)');
         print('   Agents: ${_agents.length} | Loan Officers: ${_loanOfficers.length}');
       }
 
@@ -1490,6 +1490,7 @@ class BuyerV2Controller extends GetxController {
   void clearZipCodeFilter() {
     _currentZipCode.value = null;
     _within10MilesMap = null;
+    _fallbackMilesMap = null;
     _agentsDisplayCount.value = 10;
     _loanOfficersDisplayCount.value = 10;
     _listingsDisplayCount.value = 10;

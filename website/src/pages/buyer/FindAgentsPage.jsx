@@ -10,29 +10,15 @@ import { resolveUserId, unwrapList } from '../../lib/api';
 import { useAuth } from '../../context/AuthContext';
 import * as marketplaceApi from '../../api/marketplace';
 import * as zipApi from '../../api/zipcodes';
+import {
+  CLOSEST_FALLBACK_RADIUS_MILES,
+  CONSUMER_SEARCH_RADIUS_MILES,
+  getClaimedZipsFromEntity,
+  selectByZipProximity,
+} from '../../lib/consumerZipProximity';
 
 function normalizeAgent(item) {
   return { id: item?._id || item?.id, raw: item };
-}
-
-function getClaimedZips(entity) {
-  const claimed = entity?.claimedZipCodes;
-  if (Array.isArray(claimed)) {
-    return claimed.map((z) => (typeof z === 'string' ? z : (z?.zipCode || z?.postalCode || z?.zipcode || ''))).filter(Boolean);
-  }
-  const zips = entity?.zipCodes;
-  if (Array.isArray(zips)) {
-    return zips.map((z) => (z?.zipCode || z?.postalCode || z?.zipcode || '')).filter(Boolean);
-  }
-  return [];
-}
-
-function filterAgentsByZipMap(rows, zipMap) {
-  if (!zipMap || Object.keys(zipMap).length === 0) return rows;
-  return rows.filter((row) => {
-    const zips = getClaimedZips(row?.raw);
-    return zips.some((z) => zipMap[String(z).trim()] != null);
-  });
 }
 
 export function FindAgentsPage() {
@@ -45,7 +31,8 @@ export function FindAgentsPage() {
   const [error, setError] = useState('');
   const [agents, setAgents] = useState([]);
   const [favoriteIds, setFavoriteIds] = useState(new Set());
-  const [within10MilesMap, setWithin10MilesMap] = useState({});
+  const [withinRadiusMap, setWithinRadiusMap] = useState({});
+  const [fallbackRadiusMap, setFallbackRadiusMap] = useState({});
 
   const userId = resolveUserId(user);
   const showToastRef = useRef(showToast);
@@ -57,19 +44,44 @@ export function FindAgentsPage() {
     let zipMap = {};
     if (zip && /^\d{5}$/.test(String(zip).trim())) {
       try {
-        zipMap = await zipApi.getZipCodesWithinMiles(zip.trim(), 10);
-        setWithin10MilesMap(zipMap);
+        zipMap = await zipApi.getZipCodesWithinMiles(zip.trim(), CONSUMER_SEARCH_RADIUS_MILES);
+        setWithinRadiusMap(zipMap);
       } catch (e) {
-        setWithin10MilesMap({});
+        zipMap = {};
+        setWithinRadiusMap({});
       }
     } else {
-      setWithin10MilesMap({});
+      setWithinRadiusMap({});
+      setFallbackRadiusMap({});
     }
 
     try {
       const res = await marketplaceApi.getAllAgents(1);
       const rawAgents = unwrapList(res, ['agents', 'data']) || [];
-      setAgents(rawAgents.map(normalizeAgent));
+      const normalized = rawAgents.map(normalizeAgent);
+      setAgents(normalized);
+
+      if (zip && /^\d{5}$/.test(String(zip).trim())) {
+        const inRadius = selectByZipProximity(normalized, {
+          radiusZipMap: zipMap,
+          exactZip: zip.trim(),
+          getZips: (row) => getClaimedZipsFromEntity(row?.raw),
+          fallbackCount: 0,
+        });
+        if (inRadius.length === 0) {
+          try {
+            const wideZipMap = await zipApi.getZipCodesWithinMiles(
+              zip.trim(),
+              CLOSEST_FALLBACK_RADIUS_MILES
+            );
+            setFallbackRadiusMap(wideZipMap);
+          } catch (e) {
+            setFallbackRadiusMap({});
+          }
+        } else {
+          setFallbackRadiusMap({});
+        }
+      }
 
       if (userId) {
         const favs = new Set();
@@ -147,7 +159,16 @@ export function FindAgentsPage() {
     }
   }, [userId, favoriteIds]);
 
-  const tabData = useMemo(() => filterAgentsByZipMap(agents, within10MilesMap), [agents, within10MilesMap]);
+  const tabData = useMemo(() => {
+    const trimmed = zipCode.trim();
+    if (!trimmed || !/^\d{5}$/.test(trimmed)) return agents;
+    return selectByZipProximity(agents, {
+      radiusZipMap: withinRadiusMap,
+      fallbackZipMap: fallbackRadiusMap,
+      exactZip: trimmed,
+      getZips: (row) => getClaimedZipsFromEntity(row?.raw),
+    });
+  }, [agents, withinRadiusMap, fallbackRadiusMap, zipCode]);
   const isEmpty = tabData.length === 0;
   const hasZipFilter = zipCode.trim() && /^\d{5}$/.test(zipCode.trim());
 
@@ -155,7 +176,7 @@ export function FindAgentsPage() {
     <div className="page-body">
       <PageHeader
         title="Find Agents Near You"
-        subtitle={hasZipFilter ? `Agents in ${zipCode.trim()} (within 10 miles)` : 'Search by ZIP code to find rebate-friendly agents'}
+        subtitle={hasZipFilter ? `Agents near ${zipCode.trim()} (within ${CONSUMER_SEARCH_RADIUS_MILES} miles; closest shown if none nearby)` : 'Search by ZIP code to find rebate-friendly agents'}
         icon="person"
       />
 

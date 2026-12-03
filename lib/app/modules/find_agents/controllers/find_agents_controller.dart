@@ -12,6 +12,7 @@ import 'package:getrebate/app/utils/error_handler.dart';
 import 'package:getrebate/app/utils/guest_auth_guard.dart';
 import 'package:getrebate/app/services/agent_service.dart';
 import 'package:getrebate/app/services/zip_codes_service.dart';
+import 'package:getrebate/app/utils/consumer_zip_proximity.dart';
 
 class FindAgentsController extends GetxController {
   final LocationController _locationController = Get.find<LocationController>();
@@ -25,6 +26,7 @@ class FindAgentsController extends GetxController {
   final TextEditingController zipSearchController = TextEditingController();
   /// Map of postalCode -> distanceMiles from within10miles API (same as home page)
   Map<String, double>? _within10MilesMap;
+  Map<String, double>? _fallbackMilesMap;
   
   // Store all loaded agents for filtering
   final List<AgentModel> _allLoadedAgents = [];
@@ -97,7 +99,7 @@ class FindAgentsController extends GetxController {
       try {
         _within10MilesMap = await _zipCodesService.getZipCodesWithinMiles(
           zipcode: trimmedZipCode,
-          miles: 10,
+          miles: kConsumerSearchRadiusMiles,
         );
       } on ZipCodesServiceException catch (e) {
         if (kDebugMode) print('❌ within10miles API: ${e.message}');
@@ -111,7 +113,21 @@ class FindAgentsController extends GetxController {
         _within10MilesMap = null;
       }
 
+      _fallbackMilesMap = null;
       await _loadAgents();
+
+      if (agents.isEmpty && _within10MilesMap != null) {
+        try {
+          _fallbackMilesMap = await _zipCodesService.getZipCodesWithinMiles(
+            zipcode: trimmedZipCode,
+            miles: kClosestFallbackRadiusMiles,
+          );
+          _applyZipCodeFilterAndSort();
+          agents.assignAll(_filteredAndSortedAgents);
+        } catch (e) {
+          if (kDebugMode) print('⚠️ closest fallback radius: $e');
+        }
+      }
 
       final count = agents.length;
       if (count > 0) {
@@ -137,6 +153,7 @@ class FindAgentsController extends GetxController {
   void clearZipCodeFilter() {
     selectedZipCode.value = '';
     _within10MilesMap = null;
+    _fallbackMilesMap = null;
     zipSearchController.clear();
     _loadAgents();
     if (kDebugMode) print('🧹 Find Agents: Cleared ZIP filter');
@@ -203,7 +220,7 @@ class FindAgentsController extends GetxController {
           try {
             _within10MilesMap = await _zipCodesService.getZipCodesWithinMiles(
               zipcode: selectedZipCode.value.trim(),
-              miles: 10,
+              miles: kConsumerSearchRadiusMiles,
             );
           } on ZipCodesServiceException catch (e) {
             if (kDebugMode) print('⚠️ within10miles: ${e.message}');
@@ -398,6 +415,7 @@ class FindAgentsController extends GetxController {
   void _applyZipCodeFilterAndSort() {
     if (selectedZipCode.value.isEmpty) {
       _within10MilesMap = null;
+      _fallbackMilesMap = null;
       // Only show agents who have at least one claimed zip (don't show if empty)
       _filteredAndSortedAgents.clear();
       _filteredAndSortedAgents.addAll(
@@ -409,33 +427,20 @@ class FindAgentsController extends GetxController {
 
     final zipCode = selectedZipCode.value.trim();
     final map = _within10MilesMap;
-    final useWithin10 = map != null && map.isNotEmpty;
+    final useWithinRadius = map != null && map.isNotEmpty;
 
     List<AgentModel> matchingAgents;
 
-    if (useWithin10) {
-      // Same logic as home page: include agents whose ZIPs are in the within10miles map
+    if (useWithinRadius) {
       final mapNorm = map.map((k, v) => MapEntry(k.trim(), v));
-      final zipSet = mapNorm.keys.toSet();
-
-      // Only agents who have claimed the zip (claimedZipCodes only)
-      double minDistAgent(AgentModel a) {
-        if (a.claimedZipCodes.isEmpty) return double.infinity;
-        double best = double.infinity;
-        for (final z in a.claimedZipCodes) {
-          final t = z.trim();
-          if (zipSet.contains(t)) {
-            final d = mapNorm[t] ?? double.infinity;
-            if (d < best) best = d;
-          }
-        }
-        return best;
-      }
-
-      matchingAgents = _allLoadedAgents
-          .where((a) => minDistAgent(a) < double.infinity)
-          .toList();
-      matchingAgents.sort((a, b) => minDistAgent(a).compareTo(minDistAgent(b)));
+      final fallbackNorm = _fallbackMilesMap?.map((k, v) => MapEntry(k.trim(), v));
+      matchingAgents = selectByZipProximity<AgentModel>(
+        items: _allLoadedAgents,
+        radiusZipMap: mapNorm,
+        fallbackZipMap: fallbackNorm,
+        claimedZipsOf: (a) => a.claimedZipCodes,
+        exactZip: zipCode,
+      );
     } else {
       // Only agents who have claimed this specific zip (don't show if empty)
       matchingAgents = _allLoadedAgents.where((agent) {
@@ -458,7 +463,7 @@ class FindAgentsController extends GetxController {
     }
 
     if (kDebugMode && matchingAgents.isEmpty) {
-      print('⚠️ No agents matched ZIP $zipCode (within10mi: $useWithin10)');
+      print('⚠️ No agents matched ZIP $zipCode (within${kConsumerSearchRadiusMiles}mi: $useWithinRadius)');
     }
 
     _filteredAndSortedAgents.clear();
@@ -466,7 +471,7 @@ class FindAgentsController extends GetxController {
     _totalFilteredCount.value = _filteredAndSortedAgents.length;
 
     if (kDebugMode) {
-      print('📍 Filtered by ZIP: $zipCode (within10mi: $useWithin10)');
+      print('📍 Filtered by ZIP: $zipCode (within${kConsumerSearchRadiusMiles}mi: $useWithinRadius)');
       print('   Total matching agents: ${_filteredAndSortedAgents.length}');
     }
   }

@@ -1,5 +1,7 @@
 import { http } from './http';
 import { unwrapList } from '../lib/api';
+import { trackFunnel } from '../lib/funnel';
+import { readAppliedPromo } from '../lib/promo';
 
 /**
  * Extract Stripe session_id from the current URL.
@@ -143,8 +145,9 @@ export async function searchZipCode(country, state, zipcode) {
  * Get ZIP codes within X miles of a given ZIP.
  * GET /api/v1/zip-codes/within10miles/:zipcode/:miles
  * Returns map of postalCode -> distanceMiles (for filtering agents/LOs by proximity)
+ * Default 25 miles per consumer feature specs.
  */
-export async function getZipCodesWithinMiles(zipcode, miles = 10) {
+export async function getZipCodesWithinMiles(zipcode, miles = 25) {
   const trimmed = String(zipcode ?? '').trim();
   if (!/^\d{5}$/.test(trimmed)) {
     throw new Error('ZIP code must be exactly 5 digits');
@@ -279,6 +282,11 @@ export async function claimZipCode(payload) {
   console.log('[ZIP API] claimZipCode request:', JSON.stringify(payload));
   const res = await http.post('/zip-codes/claim', payload);
   console.log('[ZIP API] claimZipCode response:', JSON.stringify(res));
+  trackFunnel('zip_selected', {
+    role: payload?.role || 'agent',
+    userId: payload?.id || payload?.userId,
+    zipcode: payload?.zipcode || payload?.postalCode || payload?.zipCode,
+  });
   return res;
 }
 
@@ -308,8 +316,22 @@ export async function getZipClaimStatus(zipcode, userId = null) {
 
 export async function createCheckoutSession(payload) {
   console.log('[ZIP API] createCheckoutSession request:', JSON.stringify(payload));
+  if (payload?.zipcode) {
+    trackFunnel('zip_selected', {
+      role: payload?.role,
+      userId: payload?.userId,
+      zipcode: payload.zipcode,
+      promoCode: payload?.promoCode || readAppliedPromo()?.code || null,
+    });
+  }
   const res = await http.post('/subscription/create-checkout-session', payload);
   console.log('[ZIP API] createCheckoutSession response:', JSON.stringify(res));
+  trackFunnel('checkout_reached', {
+    role: payload?.role,
+    userId: payload?.userId,
+    zipcode: payload?.zipcode,
+    promoCode: payload?.promoCode || readAppliedPromo()?.code || null,
+  });
   return res;
 }
 
